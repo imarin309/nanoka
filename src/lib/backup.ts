@@ -13,6 +13,8 @@ import {
 } from "./cloudProvider";
 import { generateId } from "./id";
 
+const LOCK_NAME = "nanoka-backup";
+
 export type BackupFailure = {
   id: string;
   reason: CloudErrorKind | "conflict" | "invalid" | "unknown";
@@ -112,7 +114,22 @@ function failureReason(error: unknown): BackupFailure["reason"] {
   return "unknown";
 }
 
+/**
+ * 複数のタブで同時に動くと、互いの途中の状態を読んで、
+ * 競合コピーの重複や削除したメモの復活が起きるため、1つずつ実行する
+ */
 export async function runBackup(
+  db: IDBDatabase,
+  provider: CloudProvider,
+): Promise<BackupResult> {
+  // HTTPS か localhost 以外では使えない。ロックなしで動かすとメモを壊しうるので、実行しない
+  if (!navigator.locks) {
+    throw new Error("Web Locks が使えないため、バックアップできません");
+  }
+  return navigator.locks.request(LOCK_NAME, () => runExclusively(db, provider));
+}
+
+async function runExclusively(
   db: IDBDatabase,
   provider: CloudProvider,
 ): Promise<BackupResult> {

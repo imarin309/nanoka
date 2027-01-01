@@ -25,7 +25,24 @@ const EMPTY = {
 let db: IDBDatabase;
 let cloud: FakeCloudProvider;
 
+/** jsdom は Web Locks を実装していないため、先着順に1つずつ実行する部分だけ再現する */
+function createFakeLocks() {
+  let last: Promise<unknown> = Promise.resolve();
+  return {
+    request<T>(_name: string, task: () => Promise<T>): Promise<T> {
+      const run = last.then(task);
+      last = run.catch(() => {});
+      return run;
+    },
+  };
+}
+
+function setLocks(value: unknown) {
+  Object.defineProperty(navigator, "locks", { configurable: true, value });
+}
+
 beforeEach(async () => {
+  setLocks(createFakeLocks());
   db = await openDB();
   cloud = new FakeCloudProvider();
 });
@@ -363,6 +380,78 @@ describe("処理中の割り込みと失敗", () => {
 
     expect((await runBackup(db, cloud)).aborted).toBe("quota");
     expect(cloud.files.has("z")).toBe(false);
+  });
+});
+
+describe("複数タブの同時実行", () => {
+  let otherDb: IDBDatabase;
+
+  beforeEach(async () => {
+    otherDb = await openDB();
+  });
+
+  afterEach(() => otherDb.close());
+
+  it("同じ競合を同時に処理しても、コピーは1つで記録も巻き戻らない", async () => {
+    await putMemo(db, memo("a", 10, "手元"));
+    seedRemote(memo("a", 20, "保存先"));
+
+    const results = await Promise.all([
+      runBackup(db, cloud),
+      runBackup(otherDb, cloud),
+    ]);
+
+    expect(results.flatMap((r) => r.conflictCopies)).toHaveLength(1);
+    expect(results.flatMap((r) => r.failures)).toEqual([]);
+    expect(await recordOf("a")).toEqual({
+      id: "a",
+      rev: cloud.files.get("a")?.rev,
+      updatedAt: 10,
+    });
+  });
+
+  it("一覧の取得直後に別タブが送信して削除しても、メモが復活しない", async () => {
+    await putMemo(db, memo("a", 10));
+    const list = cloud.list.bind(cloud);
+    let otherTab: Promise<void> | undefined;
+    cloud.list = async () => {
+      const files = await list();
+      if (!otherTab) {
+        otherTab = runBackup(otherDb, cloud).then(() =>
+          deleteMemo(otherDb, "a"),
+        );
+        // 直列化されていれば別タブはこの実行の終了を待つので、終わるまでは待てない
+        await Promise.race([otherTab, new Promise((r) => setTimeout(r, 50))]);
+      }
+      return files;
+    };
+
+    await runBackup(db, cloud);
+    await otherTab;
+    const last = await runBackup(db, cloud);
+
+    expect(last.restored).toEqual([]);
+    expect(await localMemo("a")).toBeUndefined();
+    expect(cloud.files.has("a")).toBe(false);
+  });
+
+  it("前の実行が例外で終わっても、次の実行は進む", async () => {
+    await putMemo(db, memo("a", 10));
+    cloud.before = () => {
+      throw new Error("想定外");
+    };
+    await expect(runBackup(db, cloud)).rejects.toThrow("想定外");
+
+    cloud.before = () => {};
+    expect(await runBackup(otherDb, cloud)).toEqual(EMPTY);
+  });
+
+  it("Web Locks が使えなければ、何もせず失敗する", async () => {
+    setLocks(undefined);
+    await putMemo(db, memo("a", 10));
+
+    await expect(runBackup(db, cloud)).rejects.toThrow("Web Locks");
+    expect(cloud.calls).toEqual([]);
   });
 });
 
