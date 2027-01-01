@@ -34,3 +34,10 @@ export type Memo = {
 export type MemoPatch = Partial<
   Pick<Memo, "title" | "content" | "entries" | "sections">
 >;
+
+export type BackupRecord = {
+  id: string;
+  rev: string;
+  /** 最後に送信したメモの updatedAt。未送信の変更があるときは null */
+  updatedAt: number | null;
+};
